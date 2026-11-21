@@ -89,6 +89,40 @@ def convert_multiband_dfmdet_result_to_strings(result, bands, shears=None):
     return updated_result
 
 
+def _compute_mfrac_at_detections(
+    mcal_obs, x_coords, y_coords, det_flag, max_objects, image_fft_size
+):
+    """Interpolate the masked fraction image at the detection positions.
+
+    Returns zeros if the observation has no masked pixels, and 0 for fill
+    (det_flag == 0) entries.
+    """
+
+    def get_mfrac_values():
+        """Compute interpolated mfrac values."""
+        _interp_mfrac = jax_compute_mfrac_interp_image(
+            mcal_obs.mfrac,
+            mcal_obs.wcs.local(),
+            image_fft_size=image_fft_size,
+        )
+        mfrac_vals = jax.vmap(lambda x, y: _interp_mfrac.xValue(x, y))(
+            x_coords, y_coords
+        )
+        # For fill values (-1, -1), the interpolation will not make sense
+        mfrac_vals = jnp.where(
+            det_flag == 1,
+            mfrac_vals,
+            jnp.array(0.0, dtype=precision_config.MFRAC_DTYPE),
+        )
+        return mfrac_vals.astype(precision_config.MFRAC_DTYPE)
+
+    def get_zero_mfrac():
+        """Return zeros when no mfrac data."""
+        return jnp.zeros(max_objects, dtype=precision_config.MFRAC_DTYPE)
+
+    return jax.lax.cond(jnp.any(mcal_obs.mfrac > 0), get_mfrac_values, get_zero_mfrac)
+
+
 @partial(
     jax.jit,
     static_argnames=[
@@ -151,31 +185,8 @@ def _process_detections_for_shear(
         Detection results for this shear
     """
 
-    # Compute mfrac values
-    def get_mfrac_values():
-        """Compute interpolated mfrac values."""
-        _interp_mfrac = jax_compute_mfrac_interp_image(
-            mcal_obs.mfrac,
-            mcal_obs.wcs.local(),
-            image_fft_size=image_fft_size,
-        )
-        mfrac_vals = jax.vmap(lambda x, y: _interp_mfrac.xValue(x, y))(
-            x_coords, y_coords
-        )
-        # For fill values (-1, -1), the interpolation will not make sense
-        mfrac_vals = jnp.where(
-            det_flag == 1,
-            mfrac_vals,
-            jnp.array(0.0, dtype=precision_config.MFRAC_DTYPE),
-        )
-        return mfrac_vals.astype(precision_config.MFRAC_DTYPE)
-
-    def get_zero_mfrac():
-        """Return zeros when no mfrac data."""
-        return jnp.zeros(max_objects, dtype=precision_config.MFRAC_DTYPE)
-
-    mfrac_vals = jax.lax.cond(
-        jnp.any(mcal_obs.mfrac > 0), get_mfrac_values, get_zero_mfrac
+    mfrac_vals = _compute_mfrac_at_detections(
+        mcal_obs, x_coords, y_coords, det_flag, max_objects, image_fft_size
     )
 
     # Pad observations once before extracting sub-observations
