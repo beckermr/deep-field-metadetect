@@ -1,3 +1,5 @@
+from ngmix.moments import MOMENTS_NAME_MAP
+
 from deep_field_metadetect.jaxify.jax_utils import (
     compute_dk,
     compute_kim_size,
@@ -22,3 +24,17 @@ MAX_OBJECTS = compute_max_objects(
     pixel_scale=DEFAULT_PIXEL_SCALE,
     number_density=DEFAULT_NUMBER_DENSITY,
 )
+
+# same bit values as ngmix.flags
+NONPOS_FLUX = 2**2
+NONPOS_VAR = 2**6
+
+EDGE_HIT = 2**20
+PSF_FAILURE = 2**21
+NOMOMENTS_FAILURE = 2**23
+ZERO_WEIGHTS = 2**25
+MISSING_BAND = 2**27
+INCONSISTENT_BANDS = 2**28
+
+
+MF_IND = MOMENTS_NAME_MAP["MF"]
