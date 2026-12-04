@@ -16,8 +16,10 @@ from deep_field_metadetect.gaussmom.gaussmom_core import (
 )
 from deep_field_metadetect.jaxify.jax_dfmd_defaults import (
     MF_IND,
+    MISSING_BAND,
     NONPOS_FLUX,
     NONPOS_VAR,
+    PSF_FAILURE,
     ZERO_WEIGHTS,
 )
 
@@ -271,4 +273,160 @@ def _make_mom_res(*, raw_mom, raw_mom_cov, raw_flux, raw_flux_var) -> GaussMomDa
         s2n=s2n,
         flux_flags=flux_flags,
         flags=flags,
+    )
+
+
+@jax.jit
+def _combine_fit_results_wavg(
+    *,
+    all_res: GaussMomData,
+    all_psf_res: GaussMomData,
+    all_wgts,
+    all_flags,
+    all_is_shear_band,
+):
+    """Combine per-band object and PSF moments into one result.
+
+    Port of ``metadetect.fitting._combine_fit_results_wavg`` for the ``wmom``
+    fitter (``fwhm_reg=0``). Per-band inputs are stacked along a leading band
+    axis.
+
+    Parameters
+    ----------
+    all_res : GaussMomData
+        Per-band object results, every field stacked along a leading band axis.
+    all_psf_res : GaussMomData
+        Per-band PSF results, stacked the same way.
+    all_wgts : jnp.ndarray, shape (nband,)
+        Per-band averaging weights (see :func:`get_band_weight`).
+    all_flags : jnp.ndarray, shape (nband,)
+        Per-band basic failure flags (e.g. ``ZERO_WEIGHTS``).
+    all_is_shear_band : jnp.ndarray of bool, shape (nband,)
+        Which bands are summed into the shape measurement. All bands still get
+        a ``band_flux``.
+
+    Returns
+    -------
+    data : dict
+        ``flags``, ``obj_flags``, ``psf_flags``, ``g1``, ``g2``, ``g_cov``,
+        ``T``, ``T_err``, ``T_flags``, ``T_ratio``, ``psf_g1``, ``psf_g2``,
+        ``psf_T``, ``s2n``, ``band_flux``, ``band_flux_err``,
+        ``band_flux_flags``. Values whose computation was flagged are NaN.
+    """
+    all_flags = all_flags.astype(jnp.int32)
+
+    # upstream flags INCONSISTENT_BANDS when the per-band inputs differ in length;
+    # under jit the shapes are fixed at trace time, so we raise instead
+    blens = {
+        "all_res": all_res.sums.shape[0],
+        "all_psf_res": all_psf_res.sums.shape[0],
+        "all_wgts": jnp.shape(all_wgts)[0],
+        "all_flags": all_flags.shape[0],
+        "all_is_shear_band": all_is_shear_band.shape[0],
+    }
+    if len(set(blens.values())) != 1:
+        raise ValueError(
+            f"per-band inputs must have the same number of bands, got {blens}"
+        )
+
+    tot_nband = all_res.sums.shape[0]
+    nband = jnp.sum(all_is_shear_band)
+
+    sum_data = _sum_bands_wavg(
+        all_res=all_res,
+        all_wgts=all_wgts,
+        all_flags=all_flags,
+        all_is_shear_band=all_is_shear_band,
+        all_wgt_res=None,
+    )
+    mdet_flags = sum_data["final_flags"]
+
+    psf_sum_data = _sum_bands_wavg(
+        all_res=all_psf_res,
+        all_wgts=all_wgts,
+        all_flags=all_flags,
+        all_is_shear_band=all_is_shear_band,
+        all_wgt_res=all_res,
+    )
+    psf_flags = psf_sum_data["final_flags"]
+    # with no (shear) bands upstream replaces the flags with MISSING_BAND and sets
+    # the band fluxes to NaN
+    no_shear_bands = (nband == 0) | (tot_nband == 0)
+    psf_flags = jnp.where(no_shear_bands, MISSING_BAND, psf_flags)
+    mdet_flags = jnp.where(no_shear_bands, MISSING_BAND, mdet_flags)
+
+    flux_flags = all_flags | all_res.flux_flags.astype(jnp.int32)
+    flux_flags = jnp.where(no_shear_bands, MISSING_BAND, flux_flags)
+    band_flux = jnp.where(no_shear_bands, jnp.nan, all_res.flux)
+    band_flux_err = jnp.where(no_shear_bands, jnp.nan, all_res.flux_err)
+
+    psf_ok = psf_flags == 0
+    # upstream only divides when the flags are 0; here the division always runs
+    # and the results of flagged sums are replaced by NaN below
+    psf_wgt_sum = psf_sum_data["wgt_sum"]
+    psf_raw_mom = psf_sum_data["raw_mom"] / psf_wgt_sum
+    psf_raw_mom_cov = psf_sum_data["raw_mom_cov"] / (psf_wgt_sum**2)
+    psf_raw_flux = psf_sum_data["flux"] / psf_wgt_sum
+    psf_raw_flux_var = psf_sum_data["flux_var"] / (psf_wgt_sum**2)
+
+    psf_momres = _make_mom_res(
+        raw_mom=psf_raw_mom,
+        raw_mom_cov=psf_raw_mom_cov,
+        raw_flux=psf_raw_flux,
+        raw_flux_var=psf_raw_flux_var,
+    )
+
+    psf_flags |= jnp.where(psf_ok, psf_momres.flags, 0)
+    psf_g1 = jnp.where(psf_ok, psf_momres.e[0], jnp.nan)
+    psf_g2 = jnp.where(psf_ok, psf_momres.e[1], jnp.nan)
+    psf_T = jnp.where(psf_ok, psf_momres.T, jnp.nan)
+
+    mdet_ok = mdet_flags == 0
+    wgt_sum = sum_data["wgt_sum"]
+    raw_mom = sum_data["raw_mom"] / wgt_sum
+    raw_mom_cov = sum_data["raw_mom_cov"] / (wgt_sum**2)
+    raw_flux = sum_data["flux"] / wgt_sum
+    raw_flux_var = sum_data["flux_var"] / (wgt_sum**2)
+
+    momres = _make_mom_res(
+        raw_mom=raw_mom,
+        raw_mom_cov=raw_mom_cov,
+        raw_flux=raw_flux,
+        raw_flux_var=raw_flux_var,
+    )
+
+    mdet_flags |= jnp.where(mdet_ok, momres.flags, 0)
+    s2n = jnp.where(mdet_ok, momres.s2n, jnp.nan)
+    T = jnp.where(mdet_ok, momres.T, jnp.nan)
+    T_err = jnp.where(mdet_ok, momres.T_err, jnp.nan)
+    T_flags = jnp.where(mdet_ok, momres.T_flags, 0)
+    g1 = jnp.where(mdet_ok, momres.e[0], jnp.nan)
+    g2 = jnp.where(mdet_ok, momres.e[1], jnp.nan)
+    g_cov = jnp.where(mdet_ok, momres.e_cov, jnp.full((2, 2), jnp.nan))
+    T_ratio = jnp.where(mdet_ok & psf_ok, T / psf_T, jnp.nan)
+
+    mdet_flags |= jnp.where(psf_flags != 0, PSF_FAILURE, 0)
+
+    # now we set the flags as they would have been set in our moments code
+    # any PSF failure in a shear band causes a non-zero flags value
+    flags = mdet_flags | jnp.bitwise_or.reduce(flux_flags, axis=0)
+
+    return dict(
+        flags=flags.astype(jnp.int32),
+        obj_flags=mdet_flags.astype(jnp.int32),
+        psf_flags=psf_flags.astype(jnp.int32),
+        g1=g1,
+        g2=g2,
+        g_cov=g_cov,
+        T=T,
+        T_err=T_err,
+        T_flags=T_flags.astype(jnp.int32),
+        T_ratio=T_ratio,
+        psf_g1=psf_g1,
+        psf_g2=psf_g2,
+        psf_T=psf_T,
+        s2n=s2n,
+        band_flux=band_flux,
+        band_flux_err=band_flux_err,
+        band_flux_flags=flux_flags,
     )
