@@ -6,12 +6,18 @@ All functions take per-band quantities stacked along a leading band axis.
 import jax
 import jax.numpy as jnp
 
-from deep_field_metadetect.gaussmom.gaussmom import GaussMom
+from deep_field_metadetect.gaussmom.gaussmom import (
+    GaussMom,
+    get_weighted_moments_stats,
+)
 from deep_field_metadetect.gaussmom.gaussmom_core import (
+    GaussMomData,
     dfmd_obs_to_gaussmom_obs,
 )
 from deep_field_metadetect.jaxify.jax_dfmd_defaults import (
     MF_IND,
+    NONPOS_FLUX,
+    NONPOS_VAR,
     ZERO_WEIGHTS,
 )
 
@@ -231,4 +237,38 @@ def _sum_bands_wavg(
         used_shear_bands=used_shear_bands,
         flux=flux,
         flux_var=flux_var,
+    )
+
+
+@jax.jit
+def _make_mom_res(*, raw_mom, raw_mom_cov, raw_flux, raw_flux_var) -> GaussMomData:
+    """Moments results from band-combined sums.
+
+    Port of ``metadetect.fitting._make_mom_res`` with ``fwhm_reg=0``: shapes and
+    size come from the combined sums, while flux, flux error and S/N come from
+    the separately averaged flux.
+    """
+    momres = get_weighted_moments_stats(
+        gaussmom_obs=None,
+        sums=raw_mom,
+        sums_cov=raw_mom_cov,
+        npix=0,
+    )
+
+    flags = momres.flags | jnp.where(raw_flux <= 0, NONPOS_FLUX, 0)
+
+    var_ok = raw_flux_var > 0
+    flux_err = jnp.where(
+        var_ok, jnp.sqrt(jnp.where(var_ok, raw_flux_var, 1.0)), jnp.nan
+    )
+    s2n = jnp.where(var_ok, raw_flux / flux_err, jnp.nan)
+    flux_flags = momres.flux_flags | jnp.where(var_ok, 0, NONPOS_VAR)
+    flags |= jnp.where(var_ok, 0, NONPOS_VAR)
+
+    return momres._replace(
+        flux=raw_flux,
+        flux_err=flux_err,
+        s2n=s2n,
+        flux_flags=flux_flags,
+        flags=flags,
     )

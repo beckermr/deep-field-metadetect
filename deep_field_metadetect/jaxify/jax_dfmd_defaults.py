@@ -25,6 +25,10 @@ MAX_OBJECTS = compute_max_objects(
     number_density=DEFAULT_NUMBER_DENSITY,
 )
 
+# same bit values as ngmix.flags
+NONPOS_FLUX = 2**2
+NONPOS_VAR = 2**6
+
 EDGE_HIT = 2**20
 PSF_FAILURE = 2**21
 NOMOMENTS_FAILURE = 2**23
