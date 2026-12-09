@@ -609,7 +609,11 @@ class GaussMom:
         vmod = gaussmom_obs.v - vcen
         umod = gaussmom_obs.u - ucen
 
-        var = 1.0 / (gaussmom_obs.pixelwise_wgt)
+        # For zero-weight pixels, var is set to 0 (avoiding NaNs)
+        wgt_ok = gaussmom_obs.pixelwise_wgt > 0
+        var = jnp.where(
+            wgt_ok, 1.0 / jnp.where(wgt_ok, gaussmom_obs.pixelwise_wgt, 1.0), 0.0
+        )
         rad2 = umod * umod + vmod * vmod
 
         circle_mask = jnp.where(jnp.sqrt(rad2) <= maxrad, 1, 0)
