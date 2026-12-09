@@ -76,10 +76,16 @@ def test_vmap_metadetect():
     # Calculate expected dimensions
     max_objects = jax_dfmd_defaults.MAX_OBJECTS
     n_shears = len(DEFAULT_SHEARS)
-    expected_detections = max_objects * n_shears * n_bands
+    # bands are combined, so one row per (detection, shear)
+    expected_detections = max_objects * n_shears
 
     assert dfmdet_res["wmom_s2n"].shape[0] == n_fields, "Incorrect batch dimension"
     assert dfmdet_res["wmom_s2n"].shape[1] == expected_detections, (
         f"Incorrect detection dimension: expected {expected_detections} "
-        f"(max_objects={max_objects} * n_shears={n_shears} * n_bands={n_bands})"
+        f"(max_objects={max_objects} * n_shears={n_shears})"
     )
+    assert dfmdet_res["wmom_band_flux"].shape == (
+        n_fields,
+        expected_detections,
+        n_bands,
+    ), "Incorrect per-band flux shape"

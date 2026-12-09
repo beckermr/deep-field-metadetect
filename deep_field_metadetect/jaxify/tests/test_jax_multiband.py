@@ -67,7 +67,11 @@ def _make_multiband_sim(
 
 def test_metadetect_single_r_band_multiband_vs_single_band():
     """Test that multiband metadetect with only r-band detection gives results
-    consistent with single-band r-band metadetect.
+    consistent with the legacy single-band r-band metadetect.
+
+    The legacy single-band pipeline fits each detection directly, while the
+    multiband pipeline combines per-band moment sums. With one band the two
+    must agree, so this validates the band combination end to end.
 
     This test creates a multiband simulation (g, r, i), then:
     1. Runs jax_multi_band_deep_field_metadetect with detbands=['r']
@@ -121,13 +125,17 @@ def test_metadetect_single_r_band_multiband_vs_single_band():
         use_sep=False,
     )["dfmdet_res"]
 
-    r_band_mask = multi_res["band"] == "r"
-    multi_r_res = {k: v[r_band_mask] for k, v in multi_res.items()}
+    # with a single measurement band the band-combined result is that band
+    assert "band" not in multi_res
+    assert multi_res["wmom_band_flux"].shape == (len(multi_res["id"]), 1)
+    multi_r_res = multi_res
 
     # Compare results for each metadetect step
     for step in ["noshear", "1p", "1m", "2p", "2m"]:
-        multi_step = multi_r_res["mdet_step"] == step
-        single_step = single_res["mdet_step"] == step
+        # only real detections: for fill rows (det_flag == 0) the band-combined
+        # PSF average is flux weighted by a non-existent object and is flagged
+        multi_step = (multi_r_res["mdet_step"] == step) & (multi_r_res["det_flag"] == 1)
+        single_step = (single_res["mdet_step"] == step) & (single_res["det_flag"] == 1)
 
         # same number of detections
         n_multi = np.sum(multi_step)
@@ -255,58 +263,36 @@ def test_metadetect_gri_bands_detect_on_ri_only():
 
     dfmdet_res = result["dfmdet_res"]
 
-    # Check that we only have results for r and i bands (not g)
-    unique_bands = np.unique(dfmdet_res["band"])
-    assert set(unique_bands) == {"r", "i"}, (
-        f"Expected measurements only in r, i bands, got {unique_bands}"
-    )
+    # one band-combined row per (detection, shear); per-band fluxes for r, i only
+    assert "band" not in dfmdet_res
+    n = len(dfmdet_res["id"])
+    for key in ["wmom_band_flux", "wmom_band_flux_err", "wmom_band_flux_flags"]:
+        assert dfmdet_res[key].shape == (n, 2), key
 
     for step in ["noshear", "1p", "1m", "2p", "2m"]:
         step_mask = dfmdet_res["mdet_step"] == step
         valid_mask = step_mask & (dfmdet_res["det_flag"] == 1)
+        assert np.sum(valid_mask) > 0, f"No detections for step {step}"
 
-        # Verify measurements exist for r and i bands only and are finite
-        for band in ["r", "i"]:
-            band_step_valid_mask = valid_mask & (dfmdet_res["band"] == band)
-            n_band_detections = np.sum(band_step_valid_mask)
-            assert n_band_detections > 0, (
-                f"No detections in {band} band for step {step}"
-            )
+        good = valid_mask & (dfmdet_res["wmom_flags"] == 0)
+        assert np.sum(good) > 0, f"No unflagged detections for step {step}"
 
-            g1 = dfmdet_res["wmom_g1"][band_step_valid_mask]
-            g2 = dfmdet_res["wmom_g2"][band_step_valid_mask]
-            s2n = dfmdet_res["wmom_s2n"][band_step_valid_mask]
-            T_ratio = dfmdet_res["wmom_T_ratio"][band_step_valid_mask]
+        g1 = dfmdet_res["wmom_g1"][good]
+        g2 = dfmdet_res["wmom_g2"][good]
+        s2n = dfmdet_res["wmom_s2n"][good]
+        T_ratio = dfmdet_res["wmom_T_ratio"][good]
+        band_flux = dfmdet_res["wmom_band_flux"][good]
 
-            assert np.all(np.isfinite(g1)), f"Non-finite g1 values in {band} band"
-            assert np.all(np.isfinite(g2)), f"Non-finite g2 values in {band} band"
-            assert np.all(s2n > 0), f"Non-positive S/N in {band} band"
-            assert np.all(T_ratio > 0), f"Non-positive T_ratio in {band} band"
+        assert np.all(np.isfinite(g1)), "Non-finite g1 values"
+        assert np.all(np.isfinite(g2)), "Non-finite g2 values"
+        assert np.all(s2n > 0), "Non-positive S/N"
+        assert np.all(T_ratio > 0), "Non-positive T_ratio"
+        assert np.all(band_flux > 0), "Non-positive band fluxes"
+        assert np.all(dfmdet_res["wmom_psf_T"][good] > 0)
 
-    # Verify that r and i bands have same detection positions
-    # (since they're detected from the same ri coadd)
+    # detection ids are unique within a step (no per-band duplicate rows)
     noshear_valid_mask = (dfmdet_res["mdet_step"] == "noshear") & (
         dfmdet_res["det_flag"] == 1
     )
-
-    r_mask = noshear_valid_mask & (dfmdet_res["band"] == "r")
-    i_mask = noshear_valid_mask & (dfmdet_res["band"] == "i")
-
-    r_x = dfmdet_res["x"][r_mask]
-    r_y = dfmdet_res["y"][r_mask]
-    r_ids = dfmdet_res["id"][r_mask]
-
-    i_x = dfmdet_res["x"][i_mask]
-    i_y = dfmdet_res["y"][i_mask]
-    i_ids = dfmdet_res["id"][i_mask]
-
-    # Same object IDs and positions across r and i bands
-    np.testing.assert_array_equal(
-        r_ids, i_ids, err_msg="Object IDs differ between r and i bands"
-    )
-    np.testing.assert_array_equal(
-        r_x, i_x, err_msg="X positions differ between r and i bands"
-    )
-    np.testing.assert_array_equal(
-        r_y, i_y, err_msg="Y positions differ between r and i bands"
-    )
+    ids = dfmdet_res["id"][noshear_valid_mask]
+    assert len(np.unique(ids)) == len(ids)
