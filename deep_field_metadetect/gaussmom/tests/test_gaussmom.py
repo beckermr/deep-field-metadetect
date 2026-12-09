@@ -198,6 +198,87 @@ def test_gaussmom_flags():
     assert np.any(flags != 0)
 
 
+def _make_masked_obs(mask_kind):
+    """A noisy, sheared, off-centre Gaussian on a stamp with an asymmetric mask
+    and non-uniform weights."""
+    rng = np.random.RandomState(seed=42)
+
+    scale = 0.2
+    dims = [33] * 2
+    cen = (np.array(dims) - 1) / 2
+
+    obj = galsim.Gaussian(fwhm=0.9).shear(g1=0.1, g2=-0.05).withFlux(100)
+    im = (
+        obj.shift(0.1, -0.05)
+        .drawImage(nx=dims[1], ny=dims[0], scale=scale, method="no_pixel")
+        .array
+    )
+    noise = 1e-2
+    im += rng.normal(scale=noise, size=im.shape)
+    weight = rng.uniform(0.5, 1.5, size=im.shape) / noise**2
+
+    if mask_kind == "column":
+        weight[:, 19] = 0.0
+    elif mask_kind == "block":
+        weight[18:24, 12:16] = 0.0
+    elif mask_kind == "scattered":
+        weight[rng.uniform(size=im.shape) < 0.1] = 0.0
+
+    jacobian = ngmix.DiagonalJacobian(row=cen[0], col=cen[1], scale=scale)
+    return Observation(image=im, weight=weight, jacobian=jacobian)
+
+
+@pytest.mark.parametrize("mask_kind", ["column", "block", "scattered"])
+def test_gaussmom_zero_weight_pixels_match_ngmix(mask_kind):
+    """Zero-weight pixels are excluded from the moments, as in ngmix.
+
+    ngmix drops pixels with weight <= 0 (``ignore_zero_weight`` in
+    ``make_pixels`` and ``pixel["ierr"] > 0`` in ``gmix_nb.get_weighted_sums``).
+    Previously they were included in the sums and gave an inf/NaN covariance
+    (``var = 1 / 0``), so this test failed.
+    """
+    ngmix_obs = _make_masked_obs(mask_kind)
+    assert np.any(ngmix_obs.weight == 0)
+
+    res = GaussMom(fwhm=1.2).go(nigmix_obs_to_gaussmom_obs(obs=ngmix_obs))
+    ngmix_res = NgmixGaussMom(fwhm=1.2).go(obs=ngmix_obs)
+
+    assert res.npix == ngmix_res["npix"] == np.sum(ngmix_obs.weight > 0)
+    assert res.flags == ngmix_res["flags"] == 0
+    for name in [
+        "sums",
+        "sums_cov",
+        "sums_norm",
+        "flux",
+        "flux_err",
+        "s2n",
+        "T",
+        "T_err",
+        "e",
+        "e_cov",
+    ]:
+        np.testing.assert_allclose(
+            getattr(res, name), ngmix_res[name], rtol=1e-10, atol=0, err_msg=name
+        )
+
+
+def test_gaussmom_zero_weight_pixels_ignore_image_values():
+    """The image values of zero-weight pixels, even NaN or inf, do not matter
+    (ngmix never reads them)."""
+    ngmix_obs = _make_masked_obs("block")
+    gaussmom_obs = nigmix_obs_to_gaussmom_obs(obs=ngmix_obs)
+
+    msk = gaussmom_obs.pixelwise_wgt == 0
+    res = GaussMom(fwhm=1.2).go(gaussmom_obs)
+    for bad in [jnp.nan, jnp.inf, 1e10]:
+        bad_obs = gaussmom_obs._replace(image=jnp.where(msk, bad, gaussmom_obs.image))
+        bad_res = GaussMom(fwhm=1.2).go(bad_obs)
+        for name in ["sums", "sums_cov", "sums_norm", "flux_err", "e", "e_cov"]:
+            np.testing.assert_array_equal(
+                getattr(bad_res, name), getattr(res, name), err_msg=name
+            )
+
+
 # Test _set_fluxerr_s2n_flux_flags
 def test_set_fluxerr_s2n_flux_flags_positive_var():
     res_flux = 10.0
