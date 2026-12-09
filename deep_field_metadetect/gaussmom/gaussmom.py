@@ -623,7 +623,9 @@ class GaussMom:
         weight = self._set_mompars(gaussmom_obs=gaussmom_obs)
         wt_noimage = circle_mask * weight
 
-        wdata = wt_noimage * gaussmom_obs.image
+        # zero masked pixels so a NaN/inf there cannot leak through 0 * nan
+        image = jnp.where(wgt_ok, gaussmom_obs.image, 0.0)
+        wdata = wt_noimage * image
 
         F = jnp.stack(
             [
