@@ -24,6 +24,75 @@ from deep_field_metadetect.jaxify.jax_dfmd_defaults import (
 )
 
 
+@jax.jit
+def fit_mbobs_wavg(*, mbobs, all_psf_res, shear_bands=None, fwhm=1.2):
+    """Measure one detection in every band and combine the bands with a weighted
+    average.
+
+    JAX version of ``metadetect.fitting.fit_mbobs_wavg`` for the ``wmom``
+    fitter (``fwhm_reg=0``). Each band is measured with
+    :func:`jax_measure_band_moments` and the bands are then combined with
+    :func:`_combine_fit_results_wavg`.
+
+    Unlike upstream, the PSF is not fit here. The PSF moments do not depend on
+    the detection, so they are measured once per band by the caller and passed
+    in as ``all_psf_res``.
+
+    Parameters
+    ----------
+    mbobs : sequence of DFMdetObservation
+        The (sub-)observations of a single detection, one per band.
+    all_psf_res : GaussMomData
+        Per-band PSF moments, every field stacked along a leading band axis in
+        the same order as ``mbobs``.
+    shear_bands : sequence of int, optional
+        Indices into ``mbobs`` of the bands used for shear. Default is to use
+        all bands.
+    fwhm : float, optional
+        The FWHM of the Gaussian weight. Default is 1.2.
+
+    Returns
+    -------
+    data : dict
+        The combined result, see :func:`_combine_fit_results_wavg`.
+    """
+    # TODO: Missing upstream bmask_flags (EDGE_HIT) and the MISSING_BAND handling.
+    # Upstream (metadetect.fitting._fit_obs) runs basic pre-checks per band:
+    # ZERO_WEIGHTS if no pixel has positive weight, EDGE_HIT if any
+    # (bmask & bmask_flags) != 0. These flags are 0 for a normal detection; when
+    # non-zero, upstream skips the band (wgt = 0, obj_res = psf_res = None), and
+    # the None later adds MISSING_BAND to the summed flags and band_flux_flags,
+    # sets band_flux/band_flux_err to NaN and drops the band from
+    # used_shear_bands. Here every band is always measured (fixed shapes under
+    # jit), so emulate it with masks: force wgt = 0 when flags != 0, then treat
+    # wgt <= 0 as "missing" (OR in MISSING_BAND, NaN the band flux, mask the
+    # band's moments out of the sums).
+    band_res, band_wgts, band_flags = [], [], []
+    for obs in mbobs:
+        res, wgt, flags = jax_measure_band_moments(obs, fwhm=fwhm)
+        band_res.append(res)
+        band_wgts.append(wgt)
+        band_flags.append(flags)
+
+    all_res = jax.tree_util.tree_map(lambda *a: jnp.stack(a, axis=0), *band_res)
+    all_wgts = jnp.stack(band_wgts)
+    all_flags = jnp.stack(band_flags)
+
+    if shear_bands is None:
+        shear_bands = list(range(len(mbobs)))
+    all_is_shear_band = (
+        jnp.zeros(len(mbobs), dtype=bool).at[jnp.asarray(shear_bands)].set(True)
+    )
+
+    return _combine_fit_results_wavg(
+        all_res=all_res,
+        all_psf_res=all_psf_res,
+        all_wgts=all_wgts,
+        all_flags=all_flags,
+        all_is_shear_band=all_is_shear_band,
+    )
+
+
 def get_band_weight(weight):
     """Per-band averaging weight: median of the positive inverse-variance pixels.
 
