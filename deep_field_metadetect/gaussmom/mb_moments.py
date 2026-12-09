@@ -136,13 +136,13 @@ def jax_measure_band_moments(obs, fwhm=1.2):
     flags : jnp.ndarray
         Basic per-band failure flags (``ZERO_WEIGHTS`` if all weights are zero).
     """
+    # TODO: upstream (metadetect.fitting._fit_obs, symmetrize=True by default)
+    # first applies symmetrize_obs_weights: a pixel's weight is set to zero if
+    # its 90/180/270 deg rotations have zero weight, so the mask is invariant
+
     res = GaussMom(fwhm).go(dfmd_obs_to_gaussmom_obs(obs))
     wgt, flags = get_band_weight(obs.weight)
     return res, wgt, flags
-
-
-def _safe(x):
-    return jnp.where(x == 0, 1.0, x)
 
 
 @jax.jit
@@ -247,12 +247,9 @@ def _sum_bands_wavg(
             jnp.where(
                 wgt_res_norm == 0,
                 1.0,
-                wgt_res_mom[:, MF_IND]
-                / _safe(wgt_res_norm)
-                / _safe(res_mom[:, MF_IND])
-                * res_norm,
+                wgt_res_mom[:, MF_IND] / wgt_res_norm / res_mom[:, MF_IND] * res_norm,
             ),
-            wgt_res_mom[:, MF_IND] / _safe(res_mom[:, MF_IND]),
+            wgt_res_mom[:, MF_IND] / res_mom[:, MF_IND],
         )
         flux_mom_ratio = jnp.where(res_mom[:, MF_IND] != 0, flux_mom_ratio, 1.0)
 
@@ -418,12 +415,21 @@ def _combine_fit_results_wavg(
         all_wgt_res=all_res,
     )
     psf_flags = psf_sum_data["final_flags"]
+
+    # TODO: verify INCONSISTENT_BANDS
+    # upstream also flags INCONSISTENT_BANDS when the object and PSF sums used
+    # different bands; with stacked inputs both always use all_is_shear_band
+    # (upstream skips a band whose result is None or lacks moments, but here
+    # every band always has a GaussMomData, so the check can never fire)
+
     # with no (shear) bands upstream replaces the flags with MISSING_BAND and sets
     # the band fluxes to NaN
     no_shear_bands = (nband == 0) | (tot_nband == 0)
     psf_flags = jnp.where(no_shear_bands, MISSING_BAND, psf_flags)
     mdet_flags = jnp.where(no_shear_bands, MISSING_BAND, mdet_flags)
 
+    # the input flags mark very basic failures and are ORed across all bands
+    # these are things like missing and or all zero-weight data, edges, etc.
     flux_flags = all_flags | all_res.flux_flags.astype(jnp.int32)
     flux_flags = jnp.where(no_shear_bands, MISSING_BAND, flux_flags)
     band_flux = jnp.where(no_shear_bands, jnp.nan, all_res.flux)
