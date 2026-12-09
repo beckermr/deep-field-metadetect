@@ -31,6 +31,8 @@ from deep_field_metadetect.jaxify.observation import (
 
 logger = logging.getLogger(__name__)
 
+# TODO: remove leagacy single band to a different file to avoid clutter
+
 
 def convert_multiband_dfmdet_result_to_strings(result, bands, shears=None):
     """Convert integer indices in dfmdet result to string labels.
@@ -122,11 +124,9 @@ def _compute_mfrac_at_detections(
         "max_objects",
         "moment_stamp_size",
         "image_fft_size",
-        "shear_idx",
-        "band_idx",
     ],
 )
-def _process_detections_for_shear(
+def _legacy_single_band_process_detections_for_shear(
     mcal_obs,
     x_coords,
     y_coords,
@@ -137,14 +137,19 @@ def _process_detections_for_shear(
     moment_stamp_size,
     image_fft_size,
     shear_idx,
-    band_idx=None,
 ):
-    """JIT-compiled post-detection processing for a single shear.
+    """Legacy single-band post-detection processing for a single shear.
 
-    This function handles everything detection:
+    Used only by the legacy single-band pipeline. It handles everything after
+    detection:
     - mfrac computation
     - sub-observation extraction
-    - moment measurements
+    - moment measurements, fitting each detection directly with
+      ``jax_fit_single_detection``
+
+    The multiband pipeline does not use this function; it measures each band
+    and combines them with ``fit_mbobs_wavg``. This function validates
+    multi-band result.
 
     Parameters
     ----------
@@ -168,9 +173,6 @@ def _process_detections_for_shear(
         FFT size for images
     shear_idx : int
         Shear index
-    band_idx : int, optional
-        Band index. If provided, adds 'band_idx' field to results.
-        Default is None (single-band mode).
 
     Returns
     -------
@@ -242,9 +244,7 @@ def _process_detections_for_shear(
         det_flag,
     )
 
-    # Add band_idx if in multiband mode
-    if band_idx is not None:
-        batch_results["band_idx"] = jnp.full(max_objects, band_idx, dtype=jnp.int32)
+    return batch_results
 
     return batch_results
 
@@ -294,10 +294,11 @@ def _jax_single_band_deep_field_metadetect_core(
     moment_stamp_size=jax_dfmd_defaults.DEFAULT_MOMENT_STAMP_SIZE,
     return_debug_info=False,
 ):
-    """JIT-compiled core function for single-band observations using JAX peak finder.
+    """JIT-compiled core of the legacy single-band pipeline (JAX peak finder).
 
     This is the jitable core implementation. Use `jax_single_band_deep_field_metadetect`
     for the wrapper with additional options.
+    This serves as a validation.
 
     Parameters
     ----------
@@ -430,9 +431,9 @@ def _jax_single_band_deep_field_metadetect_core(
         bmask_flags = jnp.where(valid_mask, mcal_res[shear].bmask[iyc, ixc], 0)
         detections.append(detres)
 
-        # Use shared jitted function for all post-detection processing
+        # Legacy single-band post-detection processing (direct per-detection fit)
         # This includes: mfrac computation, sub-obs extraction, and moment measurements
-        batch_results = _process_detections_for_shear(
+        batch_results = _legacy_single_band_process_detections_for_shear(
             mcal_res[shear],
             x_coords,
             y_coords,
@@ -489,8 +490,11 @@ def jax_single_band_deep_field_metadetect(
     use_sep=False,
     return_debug_info=False,
 ):
-    """Run deep-field metadetection for a simple scenario of a single band
+    """Legacy single-band deep-field metadetection.
+
+    Runs deep-field metadetection for a simple scenario of a single band
     with a single image per band using only post-PSF Gaussian weighted moments.
+    This serves as a validation for multi-band.
 
     Parameters
     ----------
@@ -708,9 +712,9 @@ def jax_single_band_deep_field_metadetect(
 
             detections.append(detres["catalog"])
 
-        # Use jitted function for all post-detection processing
+        # Legacy single-band post-detection processing (direct per-detection fit)
         # This includes: mfrac computation, sub-obs extraction, and moment measurements
-        batch_results = _process_detections_for_shear(
+        batch_results = _legacy_single_band_process_detections_for_shear(
             mcal_res[shear],
             x_coords,
             y_coords,
@@ -971,7 +975,7 @@ def jax_multi_band_deep_field_metadetect_jitted(
         # Process measurements for each band in detband_indices for every detection
         for band_idx in detband_indices:
             # mfrac computation, sub-obs extraction, and moment measurements
-            batch_results = _process_detections_for_shear(
+            batch_results = _legacy_single_band_process_detections_for_shear(
                 mcal_res_dict[band_idx][shear],
                 x_coords,
                 y_coords,
