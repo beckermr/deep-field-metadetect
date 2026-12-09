@@ -75,6 +75,10 @@ def compute_shear_response_from_catalog(cat, step=0.01):
     def get_mean_g(shear_name):
         mdet_step = np.array(cat["mdet_step"])
         wmom_flags = np.array(cat["wmom_flags"])
+
+        # Here only wmom_flags are tested upstream
+        # So jax version needs to be updated to set wmom_flags
+        # for non-detections explicitly
         msk = (mdet_step == shear_name) & (wmom_flags == 0)
         if np.sum(msk) == 0:
             return 0, 0

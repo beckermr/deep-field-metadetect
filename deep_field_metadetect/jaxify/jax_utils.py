@@ -227,6 +227,17 @@ def jax_fit_single_detection(
     # Fit the observation with Gaussian moments
     fres = jax_fit_gauss_mom_obs_and_psf(mbobs, fwhm=fwhm, psf_res=psf_res)
 
+    # Fill-value detections (det_flag == 0, at x = y = -1) only exist because the
+    # detection arrays have a fixed size under jit. They are still measured, on a
+    # stamp of padding and noise, so flag them explicitly and blank their
+    # measurements; otherwise a noise stamp can pass wmom_flags == 0.
+    is_fill = det_flag == 0
+    wmom_flags = fres["wmom_flags"] | jnp.where(
+        is_fill, ngmix.flags.NO_ATTEMPT, 0
+    ).astype(fres["wmom_flags"].dtype)
+    for key in ["wmom_g1", "wmom_g2", "wmom_T_ratio", "wmom_s2n"]:
+        fres[key] = jnp.where(is_fill, jnp.nan, fres[key])
+
     # Return PyTree with scalar values
     return {
         "id": jnp.array(obj_id, dtype=jnp.int64),
@@ -236,7 +247,7 @@ def jax_fit_single_detection(
         "bmask_flags": jnp.array(bmask_flag, dtype=jnp.int32),
         "mfrac": jnp.array(mfrac_val, dtype=jnp.float_),
         "det_flag": jnp.array(det_flag, dtype=jnp.int32),
-        "wmom_flags": fres["wmom_flags"],
+        "wmom_flags": wmom_flags,
         "wmom_g1": fres["wmom_g1"],
         "wmom_g2": fres["wmom_g2"],
         "wmom_T_ratio": fres["wmom_T_ratio"],
