@@ -478,7 +478,7 @@ def _combine_fit_results_wavg(
     g1 = jnp.where(mdet_ok, momres.e[0], jnp.nan)
     g2 = jnp.where(mdet_ok, momres.e[1], jnp.nan)
     g_cov = jnp.where(mdet_ok, momres.e_cov, jnp.full((2, 2), jnp.nan))
-    T_ratio = jnp.where(mdet_ok & psf_ok, T / psf_T, jnp.nan)
+    T_ratio = jnp.where(mdet_ok & (psf_flags == 0), T / psf_T, jnp.nan)
 
     mdet_flags |= jnp.where(psf_flags != 0, PSF_FAILURE, 0)
 
