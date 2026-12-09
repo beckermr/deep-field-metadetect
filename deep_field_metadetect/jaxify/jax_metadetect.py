@@ -39,7 +39,7 @@ def convert_multiband_dfmdet_result_to_strings(result, bands, shears=None):
     ----------
     result : dict
         Result from jitted core function with integer indices.
-        Must contain "dfmdet_res" key with "mdet_step_idx" and "band_idx" fields.
+        Must contain "dfmdet_res" key with an "mdet_step_idx" field.
     bands : tuple of str
         Band names (e.g., ("g", "r", "i"))
     shears : tuple, optional
@@ -51,7 +51,6 @@ def convert_multiband_dfmdet_result_to_strings(result, bands, shears=None):
     result : dict
         New result dict (copy) with string labels instead of integer indices.
         "mdet_step_idx" is replaced with "mdet_step" (strings)
-        "band_idx" is replaced with "band" (strings)
         If present, "kinfo" and "mcal_res" tuples are converted to dicts
     """
     if shears is None:
@@ -60,18 +59,12 @@ def convert_multiband_dfmdet_result_to_strings(result, bands, shears=None):
     updated_result = result.copy()
     dfmdet_res = updated_result["dfmdet_res"].copy()
 
-    # Convert mdet_step_idx and band_idx integers to string labels
+    # Convert mdet_step_idx integers to string labels
     mdet_step_strings = np.array(
         [shears[int(idx)] for idx in dfmdet_res["mdet_step_idx"]], dtype="U7"
     )
     dfmdet_res["mdet_step"] = mdet_step_strings
     del dfmdet_res["mdet_step_idx"]
-
-    band_strings = np.array(
-        [bands[int(idx)] for idx in dfmdet_res["band_idx"]], dtype="U10"
-    )
-    dfmdet_res["band"] = band_strings
-    del dfmdet_res["band_idx"]
 
     updated_result["dfmdet_res"] = dfmdet_res
 
