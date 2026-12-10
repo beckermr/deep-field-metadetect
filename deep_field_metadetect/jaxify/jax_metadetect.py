@@ -8,6 +8,10 @@ import numpy as np
 from deep_field_metadetect.detect import (
     run_detection_sep,
 )
+from deep_field_metadetect.gaussmom.mb_moments import (
+    fit_mbobs_wavg,
+    get_band_weight,
+)
 from deep_field_metadetect.jaxify import jax_dfmd_defaults, precision_config
 from deep_field_metadetect.jaxify.jax_detection import (
     _get_subobs_jax,
@@ -31,6 +35,8 @@ from deep_field_metadetect.jaxify.observation import (
 
 logger = logging.getLogger(__name__)
 
+# TODO: remove leagacy single band to a different file to avoid clutter
+
 
 def convert_multiband_dfmdet_result_to_strings(result, bands, shears=None):
     """Convert integer indices in dfmdet result to string labels.
@@ -39,7 +45,7 @@ def convert_multiband_dfmdet_result_to_strings(result, bands, shears=None):
     ----------
     result : dict
         Result from jitted core function with integer indices.
-        Must contain "dfmdet_res" key with "mdet_step_idx" and "band_idx" fields.
+        Must contain "dfmdet_res" key with an "mdet_step_idx" field.
     bands : tuple of str
         Band names (e.g., ("g", "r", "i"))
     shears : tuple, optional
@@ -51,7 +57,6 @@ def convert_multiband_dfmdet_result_to_strings(result, bands, shears=None):
     result : dict
         New result dict (copy) with string labels instead of integer indices.
         "mdet_step_idx" is replaced with "mdet_step" (strings)
-        "band_idx" is replaced with "band" (strings)
         If present, "kinfo" and "mcal_res" tuples are converted to dicts
     """
     if shears is None:
@@ -60,18 +65,12 @@ def convert_multiband_dfmdet_result_to_strings(result, bands, shears=None):
     updated_result = result.copy()
     dfmdet_res = updated_result["dfmdet_res"].copy()
 
-    # Convert mdet_step_idx and band_idx integers to string labels
+    # Convert mdet_step_idx integers to string labels
     mdet_step_strings = np.array(
         [shears[int(idx)] for idx in dfmdet_res["mdet_step_idx"]], dtype="U7"
     )
     dfmdet_res["mdet_step"] = mdet_step_strings
     del dfmdet_res["mdet_step_idx"]
-
-    band_strings = np.array(
-        [bands[int(idx)] for idx in dfmdet_res["band_idx"]], dtype="U10"
-    )
-    dfmdet_res["band"] = band_strings
-    del dfmdet_res["band_idx"]
 
     updated_result["dfmdet_res"] = dfmdet_res
 
@@ -89,17 +88,86 @@ def convert_multiband_dfmdet_result_to_strings(result, bands, shears=None):
     return updated_result
 
 
+def _compute_mfrac_at_detections(
+    mcal_obs, x_coords, y_coords, det_flag, max_objects, image_fft_size
+):
+    """Interpolate the masked fraction image at the detection positions.
+
+    Returns zeros if the observation has no masked pixels, and 0 for fill
+    (det_flag == 0) entries.
+    """
+
+    def get_mfrac_values():
+        """Compute interpolated mfrac values."""
+        _interp_mfrac = jax_compute_mfrac_interp_image(
+            mcal_obs.mfrac,
+            mcal_obs.wcs.local(),
+            image_fft_size=image_fft_size,
+        )
+        mfrac_vals = jax.vmap(lambda x, y: _interp_mfrac.xValue(x, y))(
+            x_coords, y_coords
+        )
+        # For fill values (-1, -1), the interpolation will not make sense
+        mfrac_vals = jnp.where(
+            det_flag == 1,
+            mfrac_vals,
+            jnp.array(0.0, dtype=precision_config.MFRAC_DTYPE),
+        )
+        return mfrac_vals.astype(precision_config.MFRAC_DTYPE)
+
+    def get_zero_mfrac():
+        """Return zeros when no mfrac data."""
+        return jnp.zeros(max_objects, dtype=precision_config.MFRAC_DTYPE)
+
+    return jax.lax.cond(jnp.any(mcal_obs.mfrac > 0), get_mfrac_values, get_zero_mfrac)
+
+
+@partial(jax.jit, static_argnames=["moment_stamp_size"])
+def _fit_detections_wavg(mcal_obs_list, x_coords, y_coords, psf_res, moment_stamp_size):
+    """Measure every detection in all bands and combine the bands.
+
+    Parameters
+    ----------
+    mcal_obs_list : sequence of DFMdetObservation
+        Metacalibrated observations for one shear, one per band.
+    x_coords, y_coords : array
+        Detection coordinates (padded to max_objects).
+    psf_res : GaussMomData
+        PSF moments, every field stacked along a leading band axis.
+    moment_stamp_size : int
+        Stamp size for moments.
+
+    Returns
+    -------
+    comb : dict
+        Band-combined results from ``fit_mbobs_wavg``, every value with a
+        leading detection axis.
+    wgts : array, shape (n_detections, n_bands)
+        Per-detection band averaging weights.
+    """
+    pad_width = moment_stamp_size // 2 + 1
+    padded_obs_list = [pad_observation(obs, pad_width) for obs in mcal_obs_list]
+
+    def fit_single(x, y):
+        mbobs = [
+            _get_subobs_jax(padded_obs, x, y, moment_stamp_size)
+            for padded_obs in padded_obs_list
+        ]
+        wgts = jnp.stack([get_band_weight(obs.weight)[0] for obs in mbobs])
+        return fit_mbobs_wavg(mbobs=mbobs, all_psf_res=psf_res), wgts
+
+    return jax.vmap(fit_single)(x_coords + pad_width, y_coords + pad_width)
+
+
 @partial(
     jax.jit,
     static_argnames=[
         "max_objects",
         "moment_stamp_size",
         "image_fft_size",
-        "shear_idx",
-        "band_idx",
     ],
 )
-def _process_detections_for_shear(
+def _legacy_single_band_process_detections_for_shear(
     mcal_obs,
     x_coords,
     y_coords,
@@ -110,14 +178,19 @@ def _process_detections_for_shear(
     moment_stamp_size,
     image_fft_size,
     shear_idx,
-    band_idx=None,
 ):
-    """JIT-compiled post-detection processing for a single shear.
+    """Legacy single-band post-detection processing for a single shear.
 
-    This function handles everything detection:
+    Used only by the legacy single-band pipeline. It handles everything after
+    detection:
     - mfrac computation
     - sub-observation extraction
-    - moment measurements
+    - moment measurements, fitting each detection directly with
+      ``jax_fit_single_detection``
+
+    The multiband pipeline does not use this function; it measures each band
+    and combines them with ``fit_mbobs_wavg``. This function validates
+    multi-band result.
 
     Parameters
     ----------
@@ -141,9 +214,6 @@ def _process_detections_for_shear(
         FFT size for images
     shear_idx : int
         Shear index
-    band_idx : int, optional
-        Band index. If provided, adds 'band_idx' field to results.
-        Default is None (single-band mode).
 
     Returns
     -------
@@ -215,9 +285,109 @@ def _process_detections_for_shear(
         det_flag,
     )
 
-    # Add band_idx if in multiband mode
-    if band_idx is not None:
-        batch_results["band_idx"] = jnp.full(max_objects, band_idx, dtype=jnp.int32)
+    return batch_results
+
+
+@partial(
+    jax.jit,
+    static_argnames=[
+        "max_objects",
+        "moment_stamp_size",
+        "image_fft_size",
+    ],
+)
+def _multi_band_process_detections_for_shear(
+    mcal_obs_list,
+    x_coords,
+    y_coords,
+    det_flag,
+    bmask_flags,
+    psf_res,
+    max_objects,
+    moment_stamp_size,
+    image_fft_size,
+    shear_idx,
+):
+    """Multiband post-detection processing for a single shear.
+
+    Every detection is measured in each band, and the bands are combined with
+    the upstream metadetect ``wmom`` scheme (weighted average of the raw moment
+    sums, see ``deep_field_metadetect.gaussmom.mb_moments``). It handles
+    everything after detection:
+    - per-band mfrac computation and band-weighted averaging
+    - per-band sub-observation extraction and moment measurements
+    - per-detection band measurement and combination with ``fit_mbobs_wavg``
+
+    This is deliberately separate from
+    ``_legacy_single_band_process_detections_for_shear``, which fits each
+    detection directly. Keeping the two paths independent lets the legacy
+    single-band result validate the band combination.
+
+    Parameters
+    ----------
+    mcal_obs_list : sequence of DFMdetObservation
+        Metacalibrated observations for this shear, one per measurement band.
+    x_coords : array
+        Detection x coordinates (padded to max_objects)
+    y_coords : array
+        Detection y coordinates (padded to max_objects)
+    det_flag : array
+        Detection flags (1=real, 0=fill)
+    bmask_flags : array
+        Bmask flags at detection locations
+    psf_res : GaussMomData
+        PSF moments, every field stacked along a leading band axis in the same
+        order as ``mcal_obs_list``.
+    max_objects : int
+        Maximum number of objects
+    moment_stamp_size : int
+        Stamp size for moments
+    image_fft_size : int
+        FFT size for images
+    shear_idx : int
+        Shear index
+
+    Returns
+    -------
+    batch_results : dict
+        Detection results for this shear, every value with a leading detection
+        axis of length ``max_objects``.
+    """
+    comb, wgts = _fit_detections_wavg(
+        mcal_obs_list, x_coords, y_coords, psf_res, moment_stamp_size
+    )
+
+    # stack to (n_detections, n_bands)
+    mfracs = jnp.stack(
+        [
+            _compute_mfrac_at_detections(
+                mcal_obs, x_coords, y_coords, det_flag, max_objects, image_fft_size
+            )
+            for mcal_obs in mcal_obs_list
+        ],
+        axis=1,
+    )
+
+    # band-weighted masked fraction arrays are (detection, band)
+    wgt_tot = jnp.sum(wgts, axis=1)
+    # no usable pixels in any band -> fully masked (upstream Metadetect._get_mfrac)
+    mfrac_vals = jnp.where(
+        wgt_tot > 0,
+        jnp.sum(wgts * mfracs, axis=1) / jnp.where(wgt_tot > 0, wgt_tot, 1.0),
+        1.0,
+    ).astype(precision_config.MFRAC_DTYPE)
+
+    batch_results = {
+        "id": jnp.arange(1, max_objects + 1, dtype=jnp.int64),
+        "x": jnp.asarray(x_coords, dtype=jnp.float_),
+        "y": jnp.asarray(y_coords, dtype=jnp.float_),
+        "mdet_step_idx": jnp.full(max_objects, shear_idx, dtype=jnp.int32),
+        "bmask_flags": jnp.asarray(bmask_flags, dtype=jnp.int32),
+        "mfrac": mfrac_vals,
+        "det_flag": jnp.asarray(det_flag, dtype=jnp.int32),
+    }
+    for key, val in comb.items():
+        batch_results["wmom_" + key] = val
 
     return batch_results
 
@@ -267,10 +437,11 @@ def _jax_single_band_deep_field_metadetect_core(
     moment_stamp_size=jax_dfmd_defaults.DEFAULT_MOMENT_STAMP_SIZE,
     return_debug_info=False,
 ):
-    """JIT-compiled core function for single-band observations using JAX peak finder.
+    """JIT-compiled core of the legacy single-band pipeline (JAX peak finder).
 
     This is the jitable core implementation. Use `jax_single_band_deep_field_metadetect`
     for the wrapper with additional options.
+    This serves as a validation.
 
     Parameters
     ----------
@@ -403,9 +574,9 @@ def _jax_single_band_deep_field_metadetect_core(
         bmask_flags = jnp.where(valid_mask, mcal_res[shear].bmask[iyc, ixc], 0)
         detections.append(detres)
 
-        # Use shared jitted function for all post-detection processing
+        # Legacy single-band post-detection processing (direct per-detection fit)
         # This includes: mfrac computation, sub-obs extraction, and moment measurements
-        batch_results = _process_detections_for_shear(
+        batch_results = _legacy_single_band_process_detections_for_shear(
             mcal_res[shear],
             x_coords,
             y_coords,
@@ -462,8 +633,11 @@ def jax_single_band_deep_field_metadetect(
     use_sep=False,
     return_debug_info=False,
 ):
-    """Run deep-field metadetection for a simple scenario of a single band
+    """Legacy single-band deep-field metadetection.
+
+    Runs deep-field metadetection for a simple scenario of a single band
     with a single image per band using only post-PSF Gaussian weighted moments.
+    This serves as a validation for multi-band.
 
     Parameters
     ----------
@@ -681,9 +855,9 @@ def jax_single_band_deep_field_metadetect(
 
             detections.append(detres["catalog"])
 
-        # Use jitted function for all post-detection processing
+        # Legacy single-band post-detection processing (direct per-detection fit)
         # This includes: mfrac computation, sub-obs extraction, and moment measurements
-        batch_results = _process_detections_for_shear(
+        batch_results = _legacy_single_band_process_detections_for_shear(
             mcal_res[shear],
             x_coords,
             y_coords,
@@ -855,13 +1029,19 @@ def jax_multi_band_deep_field_metadetect_jitted(
         A dictionary containing the requested results with the following keys:
 
         - "dfmdet_res" : dict (always present)
-            The deep-field metadetection results as a dictionary containing
-            detection and measurement results for all shears and all bands.
+            The deep-field metadetection results, one row per (detection, shear).
+            Bands in detband_indices are measured separately and combined with
+            the upstream metadetect ``wmom`` weighted average of the raw moment
+            sums (see ``deep_field_metadetect.gaussmom.mb_moments``).
             Keys include:
-            - id, x, y, mdet_step_idx (int), band_idx (int), bmask_flags, mfrac
-            - wmom_flags, wmom_g1, wmom_g2, wmom_T_ratio, wmom_psf_T, wmom_s2n
-            NOTE: mdet_step_idx and band_idx are integers. Wrapper function
-            to converts them to strings.
+            - id, x, y, mdet_step_idx (int), bmask_flags, mfrac, det_flag
+            - wmom_flags, wmom_obj_flags, wmom_psf_flags, wmom_g1, wmom_g2,
+              wmom_g_cov, wmom_T, wmom_T_err, wmom_T_flags, wmom_T_ratio,
+              wmom_psf_g1, wmom_psf_g2, wmom_psf_T, wmom_s2n
+            - wmom_band_flux, wmom_band_flux_err, wmom_band_flux_flags with
+              shape (n, n_detbands), in detband_indices order
+            NOTE: mdet_step_idx is an integer. The wrapper function
+            converts it to strings.
         - "kinfo" : tuple (only if return_k_info=True)
             Tuple containing (_force_stepk_field, _force_maxk_field,
             _force_stepk_psf, _force_maxk_psf) for each band in detband_indices,
@@ -917,6 +1097,11 @@ def jax_multi_band_deep_field_metadetect_jitted(
         psf_res_dict[band_idx] = jax_fit_gauss_mom_obs(
             mcal_res_dict[band_idx]["noshear"].psf
         )
+    # stacked along a leading band axis, in detband_indices order
+    psf_res = jax.tree_util.tree_map(
+        lambda *a: jnp.stack(a, axis=0),
+        *[psf_res_dict[band_idx] for band_idx in detband_indices],
+    )
 
     # For each shear, create observation list and run detection and measurements
     all_detection_results = []
@@ -941,23 +1126,22 @@ def jax_multi_band_deep_field_metadetect_jitted(
         bmask_flags = jnp.where(valid_mask, detobs.bmask[iyc, ixc], 0)
         detections.append(detres)
 
-        # Process measurements for each band in detband_indices for every detection
-        for band_idx in detband_indices:
-            # mfrac computation, sub-obs extraction, and moment measurements
-            batch_results = _process_detections_for_shear(
-                mcal_res_dict[band_idx][shear],
-                x_coords,
-                y_coords,
-                det_flag,
-                bmask_flags,
-                psf_res_dict[band_idx],
-                max_objects,
-                moment_stamp_size,
-                image_fft_size,
-                shear_idx,
-                band_idx=band_idx,
-            )
-            all_detection_results.append(batch_results)
+        # Measure every detection in each band, then combine the bands
+        # (upstream metadetect ``wmom``: weighted average of raw moment sums)
+        batch_results = _multi_band_process_detections_for_shear(
+            [mcal_res_dict[band_idx][shear] for band_idx in detband_indices],
+            x_coords,
+            y_coords,
+            det_flag,
+            bmask_flags,
+            psf_res,
+            max_objects,
+            moment_stamp_size,
+            image_fft_size,
+            shear_idx,
+        )
+
+        all_detection_results.append(batch_results)
 
     # Concatenate all batched results at once
     dfmdet_res = jax.tree_util.tree_map(
@@ -1082,11 +1266,15 @@ def jax_multi_band_deep_field_metadetect(
         A dictionary containing the requested results with the following keys:
 
         - "dfmdet_res" : dict (always present)
-            The deep-field metadetection results as a dictionary containing
-            detection and measurement results for all shears and all bands.
-            Keys include:
-            - id, x, y, mdet_step, band, bmask_flags, mfrac
-            - wmom_flags, wmom_g1, wmom_g2, wmom_T_ratio, wmom_psf_T, wmom_s2n
+            The deep-field metadetection results, one row per (detection, shear),
+            with the measurement bands combined (upstream metadetect ``wmom``
+            weighted average). Keys include:
+            - id, x, y, mdet_step, bmask_flags, mfrac, det_flag
+            - wmom_flags, wmom_obj_flags, wmom_psf_flags, wmom_g1, wmom_g2,
+              wmom_g_cov, wmom_T, wmom_T_err, wmom_T_flags, wmom_T_ratio,
+              wmom_psf_g1, wmom_psf_g2, wmom_psf_T, wmom_s2n
+            - wmom_band_flux, wmom_band_flux_err, wmom_band_flux_flags with
+              shape (n, len(detbands)), in detbands order
         - "kinfo" : dict (only if return_k_info=True)
             Dictionary keyed by band name containing tuples with
             (_force_stepk_field, _force_maxk_field, _force_stepk_psf, _force_maxk_psf).

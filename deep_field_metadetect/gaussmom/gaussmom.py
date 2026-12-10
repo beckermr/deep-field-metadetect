@@ -337,15 +337,15 @@ def get_weighted_moments_stats(
     m1_ind = MOMENTS_NAME_MAP["M1"]
     m2_ind = MOMENTS_NAME_MAP["M2"]
 
-    res_flags = 0
+    res_flags = jnp.int32(0)
 
     res_flux = sums[mf_ind]
     res_sums = sums
     res_sums_cov = sums_cov
     res_sums_norm = sums_norm if sums_norm is not None else jnp.nan
-    res_flux_flags = 0
+    res_flux_flags = jnp.int32(0)
 
-    res_T_flags = 0
+    res_T_flags = jnp.int32(0)
 
     res_flux_err = jnp.nan
     res_T = jnp.nan
