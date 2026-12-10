@@ -616,12 +616,16 @@ class GaussMom:
         )
         rad2 = umod * umod + vmod * vmod
 
-        circle_mask = jnp.where(jnp.sqrt(rad2) <= maxrad, 1, 0)
+        # like ngmix (pixel["ierr"] > 0), zero-weight pixels are excluded from
+        # all sums: sums, sums_cov, wsum and npix
+        circle_mask = jnp.where((jnp.sqrt(rad2) <= maxrad) & wgt_ok, 1, 0)
 
         weight = self._set_mompars(gaussmom_obs=gaussmom_obs)
         wt_noimage = circle_mask * weight
 
-        wdata = wt_noimage * gaussmom_obs.image
+        # zero masked pixels so a NaN/inf there cannot leak through 0 * nan
+        image = jnp.where(wgt_ok, gaussmom_obs.image, 0.0)
+        wdata = wt_noimage * image
 
         F = jnp.stack(
             [
